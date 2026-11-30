@@ -1,0 +1,6 @@
+# compiled test binaries and OS junk
+pc_sim/test_grade
+pc_sim/test_safety
+pc_sim/test_sensors
+.DS_Store
+archive/
