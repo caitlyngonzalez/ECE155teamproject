@@ -9,8 +9,8 @@
 // Output is the throttle command 0..1 (0 V..5 V on the speed controller).
 // ---------------------------------------------------------------------------
 struct CurrentLoopParams {
-  float kp = 0.045f;         // duty per amp. 20 kHz bench (IRLB8721): 3x the 1 kHz value 0.015 (pc_sim/design_gains.py). Back to 0.015 if PWM_FREQ = 1000
-  float ki = 3.75f;          // duty per amp-second. 20 kHz bench: 3x the 1 kHz value 1.25. Back to 1.25 if PWM_FREQ = 1000
+  float kp = 0.0225f;        // duty per amp. 24 V pack, tested Dec 5 (was 0.045 at 12 V)
+  float ki = 1.9f;           // duty per amp-second. 24 V pack, tested Dec 5 (was 3.75 at 12 V)
   float iMax = 8.0f;         // A, cap on the reference (775 continuous ~8-10 A)
   float iTrip = 14.0f;       // A, measured current that forces an emergency stop
   float vMotorMax = 24.0f;   // V, motor rating; caps duty when the pack is above 24 V

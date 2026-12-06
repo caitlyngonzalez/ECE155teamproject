@@ -9,7 +9,7 @@ static inline float maxf(float a, float b) { return a > b ? a : b; }
 
 float CurrentLoop::update(float iRef, float iMeas, float vBatt, bool enable, float dt) {
   // 1. Over-current trip: something is wrong (stall, short). Latch until cleared.
-  if (iMeas > p_.iTrip) tripped_ = true;
+  if (iMeas > p_.iTrip || iMeas < -p_.iTrip) tripped_ = true;   // either direction (Dec 6: -39 A never tripped)
 
   // 2. Hard stop: brake, fault, mode off, or nothing requested.
   if (!enable || tripped_ || iRef <= 0.0f) {
