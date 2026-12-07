@@ -25,7 +25,12 @@
 //   v 4      FAKE wheel speed 4 km/h (walking pace) -> also counts distance; v off = real wheel sensor
 //   d on     TRAIL DEMO: barometer-only grade, very sensitive grade gain, bench current limits,
 //            fake walking speed 4 km/h. Then: m dynamic, f 2  (fixed torque). d off = bike settings
-//   ?        status: SD file, BLE link, speed, grade
+//   r        clear a LATCHED over-current fault (motor stays OFF; battery re-stabilizes, then m dynamic)
+//   ?        status: SD file, BLE link, speed, grade, startup supervisor
+//
+// STARTUP (Dec 7): the motor always boots OFF. It arms BOOT_MODE automatically only after
+// 10 s of valid battery voltage/current, fresh torque data, zero torque and brake released,
+// and gives assist only on a NEW pedal push. t / i / m / button cannot skip these checks.
 #include <Wire.h>
 #include "control.h"
 #include "sensors.h"
@@ -33,6 +38,10 @@
 #include "torque_ble.h"
 #include "grade.h"           // Caitlyn: grade estimate (pure C++, tested in pc_sim/test_grade.cpp)
 #include "grade_sensors.h"   // Caitlyn: BMP390 + MPU-6050 on the shared I2C bus
+
+// Startup supervisor states (Dec 7). Defined up here, before the first function, because the
+// Arduino IDE auto-generates function prototypes (e.g. for supName(Sup)) at that point.
+enum class Sup { WaitPower, Stabilizing, Ready, Arming, Armed, Active, Fault };
 
 // ---------------- Pins ----------------
 const int PIN_PWM = 25;           // PWM -> MOSFET module PWM/TRIG input (module GND to ESP32 GND)
@@ -159,8 +168,10 @@ const float DEMO_WALK_KMH = 4.0f;  // fake speed while walking (no wheel sensor)
 const float DEMO_VMOTOR = 6.0f;    // V average on the motor (bike value 24). Change live with "x <volts>"
 const float DEMO_RAMP = 0.15f;     // throttle change per second (bike 2.0): 0 -> 6 V takes ~1.5 s
 // What the bike does at power-on, so no laptop is needed (same as typing "d on" + "m dynamic").
+// Dec 7: the motor always boots OFF; BOOT_MODE is armed by the startup supervisor only after
+// SUP_STABLE_MS of valid battery readings + torque/brake checks (see "STARTUP / POWER SUPERVISOR").
 const bool BOOT_DEMO = true;        // true = trail demo limits (1.2 A). false = full bike settings (8 A, real wheel sensor)
-const Mode BOOT_MODE = Mode::Dynamic;  // Mode::Off = wait for button/serial like before
+const Mode BOOT_MODE = Mode::Dynamic;  // Mode::Off = no automatic start; wait for button/serial
 float bikeKGrade, bikeIMax, bikeITrip, bikeVMotor, bikeRamp;   // saved at boot, restored by "d off"
 
 // ---------------- PWM output ----------------
@@ -209,12 +220,18 @@ bool updateBrake(uint32_t nowMs) {
 }
 ModeButton modeButton;
 
+// Dec 7: the bad-read counter is now global (was a static inside readPower) and
+// powerSampleFresh says whether THIS call got a real new sample, so the startup
+// supervisor can tell a fresh reading from a held-over last-good value.
+int powerBadReads = 0;           // consecutive failed INA reads
+bool powerSampleFresh = false;   // true only if the latest readPower() read the sensor successfully
 void readPower() {
+  powerSampleFresh = false;
   if (!inaOk) { iBatt = 0; vBatt = 0; return; }
   // A failed I2C read comes back as i = -1 LSB (-0.00125 A) and v = 0.
   // Keep the last good values instead, so one bad read doesn't zero the
   // duty limit and reset the PI integrator. After 50 bad reads in a row, give up.
-  static int badReads = 0;
+  int &badReads = powerBadReads;
 #if USE_INA226
   int16_t rawShunt = 0, rawBus = 0;
   bool ok = ina226Read(0x01, rawShunt) && ina226Read(0x02, rawBus);
@@ -227,10 +244,12 @@ void readPower() {
   bool bad = (v < 0.5f && i < 0.0f && i > -0.003f);
 #endif
   if (bad) {
-    if (++badReads > 50) { iBatt = 0; vBatt = 0; }
+    if (badReads < 30000) badReads++;
+    if (badReads > 50) { iBatt = 0; vBatt = 0; }
     return;
   }
   badReads = 0;
+  powerSampleFresh = true;
   iBatt = i;
   vBatt = v;
 }
@@ -244,16 +263,307 @@ void stopAll() {
   writeThrottle(0);
 }
 
+// Zero the PWM NOW without clearing an over-current trip (stopAll() clears it, so the
+// supervisor below never uses stopAll() on a fault path).
+void safeStop() {
+  state = RunState::Stopped;
+  mode = Mode::Off;                       // `mode` = what is actually running
+  openLoopThrottle = manualIRef = iRef = throttle = 0;
+  currentLoop.reset();
+  assistLaw.reset();
+  writeThrottle(0);
+}
+
+// =====================================================================================
+// STARTUP / POWER SUPERVISOR (Dec 7)
+// Automates the procedure that worked by hand: boot OFF -> battery on -> let it settle
+// -> m dynamic. Why: in Assist state CurrentLoop::update() runs every 10 ms and checks
+// |I| > iTrip even when i_ref = 0, so the (suspected) inrush into the 1000 uF capacitor
+// when the battery is switched on latched `tripped`. In OFF/Stopped the current loop
+// is not called, so the inrush passes harmlessly. The supervisor keeps the controller in
+// Stopped (PWM = 0) until the battery has read valid and quiet for SUP_STABLE_MS.
+// Over-current protection is NOT relaxed: once the motor can run, the current loop's
+// trip is exactly as before, and a trip is latched here until the user sends "r".
+//
+//   WAIT_POWER --valid V and I--> STABILIZING --10 s continuous--> READY
+//   READY --mode requested--> ARMING --fresh torque, torque ~0, brake off, 0.5 s--> ARMED
+//   ARMED --new pedal torque--> ACTIVE (assist)
+//   any invalid power reading -> PWM 0, back to WAIT_POWER (timer restarts)
+//   any over-current          -> FAULT (latched, PWM 0)
+// =====================================================================================
+// ---- Configuration (battery: full pack measured 28.63 V; limits below ASSUME a 7S pack
+//      (4.2 V x 7 = 29.4 V full, 3.0 V x 7 = 21 V empty). Confirm the cell count.) ----
+const float    SUP_V_PRESENT       = 5.0f;    // V: below this = battery off / disconnected
+const float    SUP_V_MIN           = 21.0f;   // V: lowest pack voltage allowed (startup AND while running)
+const float    SUP_V_MAX           = 30.0f;   // V: highest allowed (INA226 bus limit is 36 V)
+const float    SUP_V_SETTLE        = 0.5f;    // V: max drift during stabilization, else the timer restarts
+const float    SUP_I_IDLE_MAX      = 0.5f;    // A: |I| allowed while the motor is commanded OFF
+const uint32_t SUP_STABLE_MS       = 10000;   // continuous valid readings needed before assist may arm
+const int      SUP_RUN_BAD_READS   = 3;       // failed INA reads in a row tolerated once stable (3 = 30 ms)
+const uint32_t SUP_OC_PERSIST_MS   = 100;     // |I| > iTrip for this long with PWM = 0 -> real short, latch
+const float    ARM_TORQUE_ZERO_NM  = 0.5f;    // |torque| <= this counts as "zero" (crank node sends 0 below 0.3)
+const uint32_t ARM_ZERO_HOLD_MS    = 500;     // arming conditions must hold this long
+const float    ARM_START_TORQUE_NM = 1.0f;    // a NEW pedal torque >= this unlocks assist after arming
+const uint32_t ARM_TORQUE_LOST_MS  = 1000;    // torque stale this long while armed -> disarm, re-arm needed
+const uint32_t SUP_INA_RETRY_MS    = 5000;    // retry INA226 detection while it is missing
+const uint32_t SUP_STATUS_MS       = 1000;    // diagnostic print period
+
+Sup sup = Sup::WaitPower;          // (enum Sup is defined near the top of the file)
+Mode requestedMode = Mode::Off;     // what the rider/laptop asked for (BOOT_MODE at power-on)
+bool faultLatched = false;          // over-current fault: only "r" (or an ESP32 reset) clears it
+const char* supReason = "boot";
+uint32_t supSinceMs = 0;            // when the current state (or the stabilization timer) started
+float supVRef = 0;                  // voltage at the start of stabilization (drift check)
+bool ocPending = false; uint32_t ocSinceMs = 0;
+bool armHolding = false; uint32_t armSinceMs = 0;
+bool torqueLost = false; uint32_t torqueLostSinceMs = 0;
+uint32_t lastStatusMs = 0, lastInaRetryMs = 0;
+
+const char* modeName(Mode m) { return m == Mode::Static ? "STATIC" : m == Mode::Dynamic ? "DYNAMIC" : "OFF"; }
+const char* supName(Sup s) {
+  switch (s) {
+    case Sup::WaitPower: return "WAITING FOR BATTERY";
+    case Sup::Stabilizing: return "STABILIZING";
+    case Sup::Ready: return "READY";
+    case Sup::Arming: return "ARMING";
+    case Sup::Armed: return "ARMED";
+    case Sup::Active: return "ACTIVE";
+    default: return "FAULT";
+  }
+}
+
+void supEnter(Sup s, const char* why) {
+  sup = s; supReason = why; supSinceMs = millis();
+  armHolding = false; torqueLost = false;
+  lastStatusMs = millis();                       // next periodic status one period from now
+  switch (s) {
+    case Sup::WaitPower:
+      Serial.printf("# STARTUP: motor OFF (PWM 0) - waiting for valid battery power (%s)\n", why); break;
+    case Sup::Stabilizing:
+      Serial.printf("# STARTUP: battery detected %.2f V, %.3f A - stabilizing %.1f s, motor stays OFF\n",
+                    vBatt, iBatt, SUP_STABLE_MS / 1000.0f); break;
+    case Sup::Ready:
+      Serial.printf("# READY: battery stable (%.2f V). %s\n", vBatt, requestedMode == Mode::Off
+                    ? "Motor OFF - send m dynamic / m static or press the button to arm." : "Arming next."); break;
+    case Sup::Arming:
+      Serial.printf("# ARMING %s: need fresh torque data, rider torque ~0 (<= %.1f N*m), brake released\n",
+                    modeName(requestedMode), ARM_TORQUE_ZERO_NM); break;
+    case Sup::Armed:
+      Serial.printf("# ARMED %s: assist starts on the next pedal torque >= %.1f N*m\n",
+                    modeName(mode), ARM_START_TORQUE_NM); break;
+    case Sup::Active:
+      Serial.printf("# ASSIST ACTIVE (%s)\n", modeName(mode)); break;
+    case Sup::Fault:
+      Serial.printf("# !!! FAULT LATCHED: %s. PWM 0. Motor stays OFF until you send r (or reset the ESP32).\n", why); break;
+  }
+}
+
+void latchFault(const char* why) {
+  faultLatched = true;
+  safeStop();
+  requestedMode = Mode::Off; modeButton.set(Mode::Off);
+  supEnter(Sup::Fault, why);
+}
+
+// nullptr = latest INA226 sample is acceptable, else the reason it is not.
+// strict (startup): a single failed read is invalid. Otherwise SUP_RUN_BAD_READS are tolerated.
+const char* powerProblem(bool strict, bool requireIdle) {
+  if (!inaOk) return "INA226 not found";
+  if (strict ? !powerSampleFresh : powerBadReads > SUP_RUN_BAD_READS) return "INA226 read failed";
+  if (vBatt < SUP_V_PRESENT) return "no battery voltage";
+  if (vBatt < SUP_V_MIN) return "battery voltage LOW";
+  if (vBatt > SUP_V_MAX) return "battery voltage HIGH";
+  if (requireIdle && fabsf(iBatt) > SUP_I_IDLE_MAX) return "current not idle with motor OFF";
+  return nullptr;
+}
+
+void supStatus(uint32_t now) {
+  uint32_t period = (sup == Sup::Ready || sup == Sup::Fault) ? 5 * SUP_STATUS_MS : SUP_STATUS_MS;
+  if (sup == Sup::Active || now - lastStatusMs < period) return;
+  lastStatusMs = now;
+  switch (sup) {
+    case Sup::WaitPower:
+      Serial.printf("# startup: WAITING FOR BATTERY (%s)  v=%.2f V i=%.3f A\n", supReason, vBatt, iBatt); break;
+    case Sup::Stabilizing: {
+      uint32_t el = now - supSinceMs;
+      float left = el >= SUP_STABLE_MS ? 0.0f : (SUP_STABLE_MS - el) / 1000.0f;
+      Serial.printf("# startup: STABILIZING %.1f s remaining  v=%.2f V i=%.3f A\n", left, vBatt, iBatt); break;
+    }
+    case Sup::Ready:
+      Serial.printf("# READY, motor OFF (requested %s)  v=%.2f V\n", modeName(requestedMode), vBatt); break;
+    case Sup::Arming:
+      Serial.printf("# ARMING %s: waiting - %s (torque %.2f N*m, fresh %d, brake %d)\n", modeName(requestedMode),
+                    supReason, sensors.torqueNm, sensors.torqueFresh, brakeActive); break;
+    case Sup::Armed:
+      Serial.printf("# ARMED %s: waiting for pedal torque >= %.1f N*m (now %.2f)\n", modeName(mode),
+                    ARM_START_TORQUE_NM, sensors.torqueNm); break;
+    case Sup::Fault:
+      Serial.printf("# FAULT LATCHED (%s) - motor OFF. Send r to clear.\n", supReason); break;
+    default: break;
+  }
+}
+
+// Called every inner-loop tick (100 Hz) AFTER readPower()/updateBrake() and BEFORE the
+// throttle is computed, so any shutdown it decides takes effect in the same 10 ms tick.
+void superviseStartup(bool brake) {
+  uint32_t now = millis();
+
+  // 1. Latched fault: hold PWM at zero no matter what. Nothing here ever clears it.
+  if (faultLatched) {
+    if (state != RunState::Stopped) safeStop();
+    supStatus(now);
+    return;
+  }
+  if (currentLoop.tripped()) { latchFault("over-current trip (|I| > iTrip) in current loop"); return; }
+
+  // 2. With PWM at zero the only legitimate current spike is capacitor inrush, which
+  //    lasts far less than SUP_OC_PERSIST_MS. A current above iTrip that persists with
+  //    the motor commanded OFF is a genuine fault (e.g. shorted MOSFET): latch it.
+  if (state == RunState::Stopped && powerSampleFresh) {
+    if (fabsf(iBatt) > currentLoop.params().iTrip) {
+      if (!ocPending) { ocPending = true; ocSinceMs = now; }
+      else if (now - ocSinceMs >= SUP_OC_PERSIST_MS) {
+        latchFault("sustained over-current with PWM = 0 (MOSFET shorted? CUT BATTERY)"); return;
+      }
+    } else {
+      ocPending = false;
+    }
+  } else if (state != RunState::Stopped) {
+    ocPending = false;
+  }
+
+  // 3. Battery / sensor validity. Any problem -> PWM 0 immediately, timer restarts.
+  bool startup = (sup == Sup::WaitPower || sup == Sup::Stabilizing);
+  const char* prob = powerProblem(startup, startup);
+  if (prob) {
+    if (state != RunState::Stopped || mode != Mode::Off) {
+      safeStop();
+      Serial.printf("# SAFE STOP: %s (v=%.2f V, i=%.3f A) -> PWM 0\n", prob, vBatt, iBatt);
+    }
+    if (sup != Sup::WaitPower) supEnter(Sup::WaitPower, prob);
+    supReason = prob;
+    if (!inaOk && now - lastInaRetryMs >= SUP_INA_RETRY_MS) {   // e.g. INA226 powered from the buck
+      lastInaRetryMs = now;
+#if USE_INA226
+      inaOk = ina226Begin();
+#else
+      inaOk = ina.begin();
+#endif
+      Serial.println(inaOk ? "# INA sensor found on retry" : "# INA sensor still not found");
+    }
+    supStatus(now);
+    return;
+  }
+
+  // 4. Reading is valid: advance the state machine.
+  switch (sup) {
+    case Sup::WaitPower:
+      // The stabilization timer starts HERE, at the first valid battery reading (not at boot).
+      supVRef = vBatt;
+#if USE_INA226
+      ina226Write(0x00, 0x4327);   // re-apply the SAME averaging config, in case the INA226 was re-powered
+#endif
+      supEnter(Sup::Stabilizing, "battery detected");
+      break;
+
+    case Sup::Stabilizing:
+      if (fabsf(vBatt - supVRef) > SUP_V_SETTLE) {
+        Serial.printf("# STARTUP: voltage still moving (%.2f -> %.2f V), stabilization timer restarted\n", supVRef, vBatt);
+        supVRef = vBatt; supSinceMs = now;
+      } else if (now - supSinceMs >= SUP_STABLE_MS) {
+        supEnter(Sup::Ready, "stable");
+      }
+      break;
+
+    case Sup::Ready:
+      if (requestedMode != Mode::Off && state == RunState::Stopped) supEnter(Sup::Arming, "mode requested");
+      break;
+
+    case Sup::Arming: {
+      if (requestedMode == Mode::Off) { supEnter(Sup::Ready, "mode off"); break; }
+      const char* wait = !sensors.torqueFresh ? "no fresh torque data"
+                       : brake ? "brake applied"
+                       : fabsf(sensors.torqueNm) > ARM_TORQUE_ZERO_NM ? "rider torque not zero"
+                       : fabsf(iBatt) > SUP_I_IDLE_MAX ? "current not idle"
+                       : nullptr;
+      if (wait) { armHolding = false; supReason = wait; }
+      else if (!armHolding) { armHolding = true; armSinceMs = now; supReason = "conditions OK, holding"; }
+      else if (now - armSinceMs >= ARM_ZERO_HOLD_MS) {
+        currentLoop.reset(); assistLaw.reset(); iRef = 0;   // start the loops from zero
+        mode = requestedMode;
+        state = RunState::Assist;      // current loop + trip check run; i_ref held at 0 until ACTIVE
+        supEnter(Sup::Armed, "armed");
+      }
+      break;
+    }
+
+    case Sup::Armed:
+    case Sup::Active:
+      // Short BLE dropouts are already handled by AssistLaw (stale torque -> i_ref ramps to 0).
+      // A long loss disarms, so assist only returns after fresh data, zero torque and a new push.
+      if (!sensors.torqueFresh) {
+        if (!torqueLost) { torqueLost = true; torqueLostSinceMs = now; }
+        else if (now - torqueLostSinceMs >= ARM_TORQUE_LOST_MS) {
+          safeStop();
+          supEnter(Sup::Arming, "torque data lost");
+          break;
+        }
+      } else {
+        torqueLost = false;
+      }
+      if (sup == Sup::Armed && sensors.torqueFresh && !brake && sensors.torqueNm >= ARM_START_TORQUE_NM)
+        supEnter(Sup::Active, "new torque input");
+      break;
+
+    default: break;
+  }
+  supStatus(now);
+}
+
+// Every mode change (serial "m", "s", the button) goes through here. It never enables the
+// motor directly: it only sets the target; the supervisor arms when all checks pass.
+void requestMode(Mode m) {
+  if (faultLatched && m != Mode::Off) {
+    modeButton.set(Mode::Off);
+    Serial.println("# REJECTED: over-current fault latched, motor stays OFF. Send r to clear first.");
+    return;
+  }
+  if (m == requestedMode && m != Mode::Off && (sup == Sup::Armed || sup == Sup::Active)) return;  // already running
+  requestedMode = m;
+  modeButton.set(m);
+  if (state != RunState::Stopped || mode != Mode::Off) safeStop();   // any change disarms first (PWM 0)
+  if (sup == Sup::Ready || sup == Sup::Arming || sup == Sup::Armed || sup == Sup::Active)
+    supEnter(m == Mode::Off ? Sup::Ready : Sup::Arming, "mode request");
+  else if (m != Mode::Off && !faultLatched)
+    Serial.printf("# %s requested: arms automatically after %.0f s of stable battery\n", modeName(m), SUP_STABLE_MS / 1000.0f);
+  if (m == Mode::Off) Serial.println("# motor OFF - automatic start disabled until m static / m dynamic / button");
+}
+
+// Bench commands t / i may only drive the motor once the battery is stable and no fault is latched.
+bool manualDriveAllowed() {
+  if (faultLatched) { Serial.println("# REJECTED: fault latched. Send r first."); return false; }
+  if (sup == Sup::WaitPower || sup == Sup::Stabilizing) {
+    Serial.println("# REJECTED: battery not stabilized yet - motor stays OFF"); return false;
+  }
+  requestedMode = Mode::Off; modeButton.set(Mode::Off);   // bench control replaces assist
+  if (state != RunState::Stopped || mode != Mode::Off) safeStop();
+  if (sup != Sup::Ready) supEnter(Sup::Ready, "bench command");
+  return true;
+}
+
 // ---------------- Mode button ----------------
 void pollModeButton() {
   // Debounce + Off -> Static -> Dynamic -> Off cycling live in ModeButton (control.h, tested on the laptop).
+  // Dec 7: the button now only REQUESTS a mode; the supervisor decides when it may run.
   bool pressed = digitalRead(PIN_MODE_BUTTON) == LOW;
-  if (modeButton.update(pressed, millis())) {
-    mode = modeButton.mode();
-    if (mode == Mode::Off) stopAll(); else state = RunState::Assist;
-  }
-  // LED: off / solid (static) / blinking (dynamic)
-  bool led = mode == Mode::Static || (mode == Mode::Dynamic && (millis() / 250) % 2);
+  if (modeButton.update(pressed, millis())) requestMode(modeButton.mode());
+  // LED: off / solid (static) / blinking (dynamic) while armed or assisting.
+  // Dec 7: fast blink = fault latched; short flash once a second = waiting/stabilizing/arming.
+  bool led;
+  if (faultLatched) led = (millis() / 100) % 2;
+  else if (sup == Sup::Armed || sup == Sup::Active)
+    led = mode == Mode::Static || (mode == Mode::Dynamic && (millis() / 250) % 2);
+  else led = requestedMode != Mode::Off && (millis() % 1000) < 100;
   digitalWrite(PIN_MODE_LED, led);
 }
 
@@ -285,9 +595,20 @@ void handleSerial() {
   char c = line.charAt(0);
   String arg = line.substring(1);
   arg.trim();
-  if (c == 't') { state = RunState::OpenLoop; openLoopThrottle = arg.toFloat(); }
-  else if (c == 'i') { state = RunState::CurrentRef; manualIRef = arg.toFloat(); }
-  else if (c == 's') { stopAll(); mode = Mode::Off; modeButton.set(mode); }
+  // Dec 7: t / i / m / s / d all go through the startup supervisor (cannot bypass it).
+  if (c == 't') { if (manualDriveAllowed()) { state = RunState::OpenLoop; openLoopThrottle = arg.toFloat(); } }
+  else if (c == 'i') { if (manualDriveAllowed()) { state = RunState::CurrentRef; manualIRef = arg.toFloat(); } }
+  else if (c == 's') { stopAll(); requestMode(Mode::Off); }
+  else if (c == 'r') {                         // clear a latched over-current fault (motor stays OFF)
+    if (!faultLatched) Serial.println("# no fault latched");
+    else {
+      faultLatched = false;
+      stopAll();                               // also clears the current loop's trip flag
+      requestedMode = Mode::Off; modeButton.set(Mode::Off);
+      supEnter(Sup::WaitPower, "fault cleared by user - battery must re-stabilize");
+      Serial.println("# fault cleared. Motor OFF; after re-stabilizing send m dynamic to arm.");
+    }
+  }
   else if (c == 'z') {
     energy.reset();
     fakeDistM = 0;
@@ -310,7 +631,8 @@ void handleSerial() {
     if (vm >= 1.0f && vm <= 24.0f) currentLoop.params().vMotorMax = vm;
     Serial.printf("# speed cap: motor <= %.1f V avg\n", currentLoop.params().vMotorMax);
   } else if (c == 'd') {
-    setDemo(arg == "on");
+    setDemo(arg == "on");                      // stops the motor and sets mode Off (as before)
+    requestMode(Mode::Off);                    // ... and keeps the supervisor in step: no auto re-arm
   } else if (c == 'l') {
     grade.relevel();
     Serial.println("# re-leveling IMU: keep the bike still for 2 s");
@@ -325,15 +647,15 @@ void handleSerial() {
                   sensors.gradePct, grade.baroGradePct(), grade.imuGradePct(), grade.altitudeM(),
                   GradeSensors::pressurePa(), grade.levelOffsetDeg(), grade.leveled() ? "" : " [LEVELING]",
                   fakeGrade ? " [FAKE ON]" : "");
+    Serial.printf("# startup: %s (%s), requested %s, running %s, fault %d, v=%.2f V i=%.3f A\n",
+                  supName(sup), supReason, modeName(requestedMode), modeName(mode), faultLatched, vBatt, iBatt);
   }
   else if (c == 'g') {
     int sp = arg.indexOf(' ');
     currentLoop.params().kp = arg.substring(0, sp).toFloat();
     currentLoop.params().ki = arg.substring(sp + 1).toFloat();
   } else if (c == 'm') {
-    mode = arg == "static" ? Mode::Static : arg == "dynamic" ? Mode::Dynamic : Mode::Off;
-    modeButton.set(mode);
-    if (mode == Mode::Off) stopAll(); else state = RunState::Assist;
+    requestMode(arg == "static" ? Mode::Static : arg == "dynamic" ? Mode::Dynamic : Mode::Off);
   }
   Serial.printf("# ok: %s  (kp=%.4f ki=%.3f)\n", line.c_str(), currentLoop.params().kp,
                 currentLoop.params().ki);
@@ -366,13 +688,17 @@ void outerLoop() {
   }
   sensors.gradePct = fakeGrade ? fakeGradePct : grade.gradePct();
   sensors.brake = brakeActive;
-  if (state == RunState::Assist) iRef = assistLaw.update(mode, sensors, OUTER_MS / 1000.0f);
+  if (state == RunState::Assist) {
+    iRef = assistLaw.update(mode, sensors, OUTER_MS / 1000.0f);
+    if (sup != Sup::Active) { assistLaw.reset(); iRef = 0; }   // ARMED: no assist until a new pedal push
+  }
 }
 
 void innerLoop() {
   readPower();
   bool brake = updateBrake(millis());
   float dt = INNER_MS / 1000.0f;
+  superviseStartup(brake);     // Dec 7: may force Stopped (PWM 0) in this same tick
 
   if (state == RunState::OpenLoop) {
     // Bench only: still respect brake and over-current.
@@ -386,6 +712,14 @@ void innerLoop() {
     throttle = 0;
   }
   writeThrottle(throttle);
+
+  // Dec 7: latch an over-current in the SAME tick it happens, so no serial command
+  // (s / m off / d call stopAll(), which clears the loop's flag) can erase it first.
+  if (!faultLatched) {
+    if (currentLoop.tripped()) latchFault("over-current trip (|I| > iTrip) in current loop");
+    else if (state == RunState::OpenLoop && powerSampleFresh && fabsf(iBatt) > currentLoop.params().iTrip)
+      latchFault("over-current (|I| > iTrip) in open-loop bench mode");
+  }
 
   // STUCK-ON DETECTOR (Dec 6): motor current while we command ZERO throttle means the
   // MOSFET is shorted or the motor is wired around it. Firmware cannot stop that -- warn loudly.
@@ -408,7 +742,7 @@ void logRow() {
   r.wh = energy.wh(); r.vBatt = vBatt;
   r.torqueNm = sensors.torqueNm; r.cadenceRpm = fakeTorque ? 0 : torque.cadenceRpm;
   r.distKm = wheelDistanceKm();
-  r.mode = (uint8_t)mode; r.tripped = currentLoop.tripped();
+  r.mode = (uint8_t)mode; r.tripped = currentLoop.tripped() || faultLatched;
   r.torqueFresh = sensors.torqueFresh; r.brake = sensors.brake;
   SdLogger::log(r);
 }
@@ -417,7 +751,7 @@ void printLog() {
   // CSV: same columns the laptop scripts expect (plus a few extras)
   Serial.printf("%.2f,%.3f,%.3f,%.3f,%.4f,%.2f,%.2f,%.4f,%d,%.2f,%d\n", millis() / 1000.0f, iRef,
                 iBatt, iBatt, throttle, sensors.speedKmh, sensors.gradePct, energy.wh(), (int)mode,
-                vBatt, currentLoop.tripped());
+                vBatt, (int)(currentLoop.tripped() || faultLatched));
 }
 
 void setup() {
@@ -461,9 +795,14 @@ void setup() {
   TorqueBle::begin();
   Serial.println("# BLE: searching for torque node");
   setDemo(BOOT_DEMO);                                    // also clears any trip
-  mode = BOOT_MODE; modeButton.set(mode);
-  if (mode != Mode::Off) state = RunState::Assist;
-  Serial.printf("# boot: demo %s, mode %d (no laptop needed)\n", BOOT_DEMO ? "ON" : "OFF", (int)mode);
+  // Dec 7: ALWAYS boot with the motor OFF and PWM 0. BOOT_MODE is only the TARGET: the
+  // startup supervisor arms it after the battery has read valid for SUP_STABLE_MS and the
+  // torque/brake checks pass (no laptop needed). Same path with USB or buck power.
+  safeStop();
+  requestedMode = BOOT_MODE; modeButton.set(requestedMode);
+  supEnter(Sup::WaitPower, "boot");
+  Serial.printf("# boot: demo %s, motor OFF. Auto-start target: %s (after %.0f s of stable battery)\n",
+                BOOT_DEMO ? "ON" : "OFF", modeName(requestedMode), SUP_STABLE_MS / 1000.0f);
   Serial.println("t,i_ref,i_batt,i_motor,throttle,speed_kmh,grade_pct,wh,mode,v_batt,tripped");
 }
 
