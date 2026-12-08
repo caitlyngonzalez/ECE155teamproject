@@ -30,7 +30,7 @@
 constexpr uint8_t HX711_DOUT_PIN = 10;   // D10
 constexpr uint8_t HX711_SCK_PIN  = 20;   // D7
 float COUNTS_PER_NM = 17461.7f;         // calibrated Dec 4: motor 0.35 kg at 0.21 m (0.72 N*m). 0 = uncalibrated
-bool  invertSign    = true;           // from calibration (invert=1)
+bool  invertSign    = false;           // from calibration (invert=1), false if torque are is on non-drive side, true if on drive side
 constexpr float COAST_NM     = 0.3f;     // below this = coasting (sends 0). Noise is ~0.1 N*m
 constexpr float PEDAL_RPM    = 60.0f;    // no cadence sensor yet: send 60 rpm while torque > COAST_NM
 constexpr uint8_t AVG_N      = 3;        // moving average of HX711 samples (10 SPS -> ~0.1 s lag)
