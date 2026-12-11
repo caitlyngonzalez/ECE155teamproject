@@ -1,3 +1,6 @@
+// Original XIAO bench-test wiring.
+// Main ESP32 integration must use the project's
+// existing I2C pins (typically GPIO 21 / GPIO 22).
 
 #include <Wire.h>
 
