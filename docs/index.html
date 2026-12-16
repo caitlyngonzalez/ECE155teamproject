@@ -108,6 +108,7 @@ td.n{font-family:var(--mono);font-size:13px;font-variant-numeric:tabular-nums;co
 .vid b{font-family:var(--display);font-size:18px;font-weight:600;letter-spacing:-.015em}
 .vid span:last-child{color:var(--muted);font-size:14px}
 .team{display:grid;grid-template-columns:repeat(4,1fr);gap:0 28px;margin-top:36px}
+.team .card img{width:100%;aspect-ratio:4/5;object-fit:cover;border-radius:6px;display:block;margin-bottom:14px}
 .team .card h3{margin-bottom:2px}
 .team .role{font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted);margin-bottom:10px}
 .reportbox{display:flex;flex-wrap:wrap;align-items:flex-end;justify-content:space-between;gap:24px}
@@ -289,10 +290,10 @@ footer .wrap{display:flex;flex-wrap:wrap;gap:10px 28px;justify-content:space-bet
   <div class="eyebrow">Team 3</div>
   <h2>Four people, four subsystems.</h2>
   <div class="team">
-    <div class="card"><h3>Caitlyn Gonzalez</h3><div class="role">Grade sensing, analysis, diagrams</div><p>Created the project repository and wrote its grade-estimation and analysis code, ported the estimator to the main ESP32 with Gladys, ran the stair test, wired the battery harness, and made the diagrams and figures.</p></div>
-    <div class="card"><h3>Gladys Kozyra</h3><div class="role">Motor control firmware</div><p>Built the design model, wrote and tuned the PI current loop, the assist law, the safety layers and SD logging, designed the battery harness, and integrated the torque link, grade estimate and current sensor.</p></div>
-    <div class="card"><h3>Juan Morales</h3><div class="role">Crank torque sensing</div><p>Bonded the full strain-gauge bridge to the crank, wrote the HX711 acquisition firmware, characterized noise and drift, brought up and calibrated the replacement INA226 current sensor, and led the start-up supervisor.</p></div>
-    <div class="card"><h3>Oscar Vazquez</h3><div class="role">Mechanical drive</div><p>Designed the two-motor clamp in CAD, printed the mount and couplers, cast the silicone rollers, mounted both motors on the bike and ran the first drive tests.</p></div>
+    <div class="card"><img src="img/team-caitlyn.jpg" alt="Headshot of Caitlyn Gonzalez" loading="lazy"><h3>Caitlyn Gonzalez</h3><div class="role">Grade sensing, analysis, diagrams</div><p>Created the project repository and wrote its grade-estimation and analysis code, ported the estimator to the main ESP32 with Gladys, ran the stair test, wired the battery harness, and made the diagrams and figures.</p></div>
+    <div class="card"><img src="img/team-gladys.jpg" alt="Headshot of Gladys Kozyra" loading="lazy"><h3>Gladys Kozyra</h3><div class="role">Motor control firmware</div><p>Built the design model, wrote and tuned the PI current loop, the assist law, the safety layers and SD logging, designed the battery harness, and integrated the torque link, grade estimate and current sensor.</p></div>
+    <div class="card"><img src="img/team-juan.jpg" alt="Headshot of Juan Morales" loading="lazy"><h3>Juan Morales</h3><div class="role">Crank torque sensing</div><p>Bonded the full strain-gauge bridge to the crank, wrote the HX711 acquisition firmware, characterized noise and drift, brought up and calibrated the replacement INA226 current sensor, and led the start-up supervisor.</p></div>
+    <div class="card"><img src="img/team-oscar.jpg" alt="Headshot of Oscar Vazquez" loading="lazy"><h3>Oscar Vazquez</h3><div class="role">Mechanical drive</div><p>Designed the two-motor clamp in CAD, printed the mount and couplers, cast the silicone rollers, mounted both motors on the bike and ran the first drive tests.</p></div>
   </div>
   <p class="cap" style="margin-top:22px">Course: ECE 155 Systems and Control, Fall 2026, taught by Professors Na Li and Heng Yang. We thank the EE Active Learning Labs staff and the course staff for guidance on fabrication, testing and lab safety. Reference: D. G. Wilson and T. Schmidt, <i>Bicycling Science</i>, 4th ed., MIT Press, 2020.</p>
 </div></section>
